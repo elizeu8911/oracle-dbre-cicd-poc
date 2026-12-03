@@ -1,0 +1,114 @@
+name: DBRE Oracle CI/CD Guardrails & Ephemeral Schema Test
+
+on:
+  pull_request:
+    paths:
+      - "sql/migrations/**/*.sql"
+      - "scripts/**/*.py"
+      - ".github/workflows/db-cicd.yml"
+  workflow_dispatch:
+    inputs:
+      ticket_branch:
+        description: "Ticket branch / schema name for manual interview demo (e.g., RITM00001)"
+        required: true
+        default: "RITM00001"
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  validate-and-test-oracle:
+    name: SQL Lint, Guardrails & RDS Oracle Execution
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set Up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python Dependencies (Thin Mode - No Instant Client)
+        run: |
+          python -m pip install --upgrade pip
+          pip install oracledb boto3
+
+      - name: Determine Ticket Branch & Changed Migration SQL Files
+        id: detect
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BRANCH_NAME="${{ github.head_ref }}"
+            CHANGED_SQL=$(git diff --name-only --diff-filter=ACMR origin/${{ github.base_ref }}...HEAD -- 'sql/migrations/*.sql' | tr '\n' ' ')
+          else
+            BRANCH_NAME="${{ inputs.ticket_branch }}"
+            CHANGED_SQL=$(ls sql/migrations/*.sql 2>/dev/null | tr '\n' ' ')
+          fi
+
+          echo " Ticket Branch: ${BRANCH_NAME}"
+          if [[ ! "${BRANCH_NAME}" =~ ^(RITM|CHG|feature/RITM|feature/CHG) ]]; then
+            echo "::warning::Branch '${BRANCH_NAME}' does not start with standard RITM* or CHG* ticket prefix."
+          fi
+
+          if [ -z "${CHANGED_SQL// }" ]; then
+            echo "No SQL migration files detected; defaulting to sample migration."
+            CHANGED_SQL="sql/migrations/RITM00001_sample_change.sql"
+          fi
+
+          echo "branch=${BRANCH_NAME}" >> "$GITHUB_OUTPUT"
+          echo "sql_files=${CHANGED_SQL}" >> "$GITHUB_OUTPUT"
+
+      - name: Step 1 - Run SQL Standards & DBRE Risk Guardrails (validate_sql.py)
+        id: lint
+        run: |
+          python scripts/validate_sql.py ${{ steps.detect.outputs.sql_files }} --report test_lint_report.txt
+
+      - name: Step 2 - Hydrate S3 Baseline & Execute on RDS Oracle (run_oracle_test.py)
+        id: oracle_test
+        if: success()
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          S3_BUCKET_NAME: ${{ secrets.S3_BUCKET_NAME }}
+          DUMP_FILE_NAME: ${{ secrets.DUMP_FILE_NAME }}
+          DB_HOST: ${{ secrets.DB_HOST }}
+          DB_PORT: ${{ secrets.DB_PORT }}
+          DB_SERVICE_NAME: ${{ secrets.DB_SERVICE_NAME }}
+          DB_USER: ${{ secrets.DB_USER }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+        run: |
+          python scripts/run_oracle_test.py ${{ steps.detect.outputs.sql_files }} \
+            --branch "${{ steps.detect.outputs.branch }}" \
+            --report test_lint_report.txt \
+            --keep-schema
+
+      - name: Step 3 - Upload SQL & Audit Report Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dbre-validation-report-${{ steps.detect.outputs.branch }}
+          path: |
+            test_lint_report.txt
+            sql/migrations/*.sql
+          retention-days: 14
+
+      - name: Step 4 - Send Optional Email Report (send_report.py)
+        if: always()
+        env:
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
+        run: |
+          STATUS="${{ job.status }}"
+          python scripts/send_report.py \
+            --report test_lint_report.txt \
+            --branch "${{ steps.detect.outputs.branch }}" \
+            --status "${STATUS^^}" \
+            ${{ steps.detect.outputs.sql_files }}
