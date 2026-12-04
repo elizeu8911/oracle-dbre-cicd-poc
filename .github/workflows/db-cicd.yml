@@ -49,7 +49,7 @@ jobs:
             CHANGED_SQL=$(ls sql/migrations/*.sql 2>/dev/null | tr '\n' ' ')
           fi
 
-          echo " Ticket Branch: ${BRANCH_NAME}"
+          echo "Ticket Branch: ${BRANCH_NAME}"
           if [[ ! "${BRANCH_NAME}" =~ ^(RITM|CHG|feature/RITM|feature/CHG) ]]; then
             echo "::warning::Branch '${BRANCH_NAME}' does not start with standard RITM* or CHG* ticket prefix."
           fi
@@ -71,16 +71,18 @@ jobs:
         id: oracle_test
         if: success()
         env:
+          # Strictly Secrets
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          AWS_REGION: ${{ secrets.AWS_REGION }}
-          S3_BUCKET_NAME: ${{ secrets.S3_BUCKET_NAME }}
-          DUMP_FILE_NAME: ${{ secrets.DUMP_FILE_NAME }}
-          DB_HOST: ${{ secrets.DB_HOST }}
-          DB_PORT: ${{ secrets.DB_PORT }}
-          DB_SERVICE_NAME: ${{ secrets.DB_SERVICE_NAME }}
-          DB_USER: ${{ secrets.DB_USER }}
           DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          # Works whether stored in Secrets OR Variables
+          AWS_REGION: ${{ secrets.AWS_REGION || vars.AWS_REGION }}
+          S3_BUCKET_NAME: ${{ secrets.S3_BUCKET_NAME || vars.S3_BUCKET_NAME }}
+          DUMP_FILE_NAME: ${{ secrets.DUMP_FILE_NAME || vars.DUMP_FILE_NAME }}
+          DB_HOST: ${{ secrets.DB_HOST || vars.DB_HOST }}
+          DB_PORT: ${{ secrets.DB_PORT || vars.DB_PORT }}
+          DB_SERVICE_NAME: ${{ secrets.DB_SERVICE_NAME || vars.DB_SERVICE_NAME }}
+          DB_USER: ${{ secrets.DB_USER || vars.DB_USER }}
         run: |
           python scripts/run_oracle_test.py ${{ steps.detect.outputs.sql_files }} \
             --branch "${{ steps.detect.outputs.branch }}" \
@@ -100,11 +102,13 @@ jobs:
       - name: Step 4 - Send Optional Email Report (send_report.py)
         if: always()
         env:
-          SMTP_HOST: ${{ secrets.SMTP_HOST }}
-          SMTP_PORT: ${{ secrets.SMTP_PORT }}
-          SMTP_USER: ${{ secrets.SMTP_USER }}
+          # Strictly Secret
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
-          NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
+          # Works whether stored in Secrets OR Variables
+          SMTP_HOST: ${{ secrets.SMTP_HOST || vars.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT || vars.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER || vars.SMTP_USER }}
+          NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL || vars.NOTIFY_EMAIL }}
         run: |
           STATUS="${{ job.status }}"
           python scripts/send_report.py \
