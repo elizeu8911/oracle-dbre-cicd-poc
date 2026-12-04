@@ -2,10 +2,11 @@
 """
 run_oracle_test.py
 Executes isolated schema testing on Amazon RDS for Oracle using python-oracledb (thin mode):
-1. Derives clean uppercase Oracle schema/user from the Git ticket branch (e.g., RITM00001).
-2. Recreates the isolated ticket user with least-privilege DDL/DML grants.
-3. Downloads baseline_dump.sql from S3 and hydrates the ticket schema.
-4. Executes validated PR migration SQL scripts and appends results to test_lint_report.txt.
+1. Dynamically discovers the live RDS Oracle endpoint via boto3 (when DB_HOST is omitted/AUTO).
+2. Derives clean uppercase Oracle schema/user from the Git ticket branch (e.g., RITM00001).
+3. Recreates the isolated ticket user with least-privilege DDL/DML grants.
+4. Downloads baseline_data.sql from S3 and hydrates the ticket schema.
+5. Executes validated PR migration SQL scripts and appends results to test_lint_report.txt.
 """
 
 import argparse
@@ -17,6 +18,7 @@ import sys
 from datetime import datetime, timezone
 
 import boto3
+from botocore.exceptions import ClientError
 import oracledb
 
 
@@ -24,6 +26,36 @@ def get_env_default(name: str, default: str) -> str:
     """Return stripped env var value, falling back to default if unset OR empty string."""
     val = os.environ.get(name, "").strip()
     return val if val else default
+
+
+def discover_rds_endpoint(aws_region: str, db_identifier: str) -> tuple[str, int, str]:
+    """Query AWS RDS API for the live endpoint address, port, and status of db_identifier."""
+    rds = boto3.client("rds", region_name=aws_region)
+    try:
+        resp = rds.describe_db_instances(DBInstanceIdentifier=db_identifier)
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code", "Unknown")
+        if code == "DBInstanceNotFound":
+            raise RuntimeError(
+                f"RDS instance '{db_identifier}' not found in {aws_region}. "
+                f"Run 'terraform apply' before executing database tests."
+            ) from exc
+        raise
+
+    instances = resp.get("DBInstances", [])
+    if not instances:
+        raise RuntimeError(f"RDS API returned no instances for identifier '{db_identifier}'.")
+
+    inst = instances[0]
+    status = inst.get("DBInstanceStatus", "unknown")
+    endpoint = inst.get("Endpoint")
+    if not endpoint or not endpoint.get("Address"):
+        raise RuntimeError(
+            f"RDS instance '{db_identifier}' is currently in status '{status}' and has no endpoint yet. "
+            f"Wait until status is 'available' and re-run."
+        )
+
+    return endpoint["Address"], int(endpoint.get("Port", 1521)), status
 
 
 def derive_schema_name(branch_name: str) -> str:
@@ -107,11 +139,13 @@ def main() -> int:
     parser.add_argument("--keep-schema", action="store_true", help="Retain ticket schema after run for live inspection")
     args = parser.parse_args()
 
-    # Read optional/defaultable settings safely (handles empty "" passed by unset GitHub Secrets)
+    # Read optional/defaultable settings safely (handles empty "" passed by unset GitHub Secrets/Vars)
     aws_region = get_env_default("AWS_REGION", "us-east-1")
-    s3_bucket = get_env_default("S3_BUCKET_NAME", "nc-poc-elizeu")
-    dump_key = get_env_default("DUMP_FILE_NAME", "baseline_dump.sql")
+    s3_bucket = get_env_default("S3_BUCKET_NAME", "cicd-poc-elizeu")
+    dump_key = get_env_default("DUMP_FILE_NAME", "baseline_data.sql")
+    db_identifier = get_env_default("DB_IDENTIFIER", "dbre-poc-oracle-se2")
     db_service = get_env_default("DB_SERVICE_NAME", "ORCL")
+    db_user = get_env_default("DB_USER", "dbadmin")
 
     raw_port = get_env_default("DB_PORT", "1521")
     try:
@@ -123,8 +157,8 @@ def main() -> int:
         )
         return 1
 
-    # Validate strictly required secrets upfront with actionable diagnostics
-    required_vars = ["DB_HOST", "DB_USER", "DB_PASSWORD", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]
+    # Validate strictly required secrets upfront (DB_HOST is no longer required!)
+    required_vars = ["DB_PASSWORD", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]
     missing = [v for v in required_vars if not os.environ.get(v, "").strip()]
     if missing:
         append_report(
@@ -135,15 +169,13 @@ def main() -> int:
                 f"Timestamp (UTC) : {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}",
                 "=" * 76,
                 f"[CONFIG ERROR] Missing or empty GitHub Actions Secrets: {', '.join(missing)}",
-                "Verify Repository Settings -> Secrets and variables -> Actions (not Codespaces/Environment secrets).",
+                "Verify Repository Settings -> Secrets and variables -> Actions -> Secrets.",
             ],
         )
         return 1
 
-    # Strip accidental ':port' suffix if rds_endpoint was pasted into DB_HOST instead of rds_address
-    db_host = os.environ["DB_HOST"].strip().split(":")[0]
-    db_user = os.environ["DB_USER"].strip()
     db_password = os.environ["DB_PASSWORD"].strip()
+    configured_host = os.environ.get("DB_HOST", "").strip()
 
     schema_name = derive_schema_name(args.branch)
     logs = [
@@ -151,19 +183,31 @@ def main() -> int:
         "ORACLE RDS ISOLATED SCHEMA EXECUTION REPORT",
         f"Timestamp (UTC) : {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}",
         f"Branch / Schema : {args.branch} -> {schema_name}",
-        f"RDS Endpoint    : {db_host}:{db_port}/{db_service}",
         f"Baseline Source : s3://{s3_bucket}/{dump_key}",
-        "=" * 76,
     ]
 
     try:
-        # 1. Download baseline SQL from S3
+        # 1. Resolve RDS Hostname (explicit DB_HOST override OR dynamic boto3 discovery)
+        if configured_host and configured_host.upper() != "AUTO":
+            db_host = configured_host.split(":")[0]
+            logs.append(f"RDS Endpoint    : {db_host}:{db_port}/{db_service} (from DB_HOST variable)")
+        else:
+            db_host, discovered_port, rds_status = discover_rds_endpoint(aws_region, db_identifier)
+            if not os.environ.get("DB_PORT", "").strip():
+                db_port = discovered_port
+            logs.append(
+                f"RDS Endpoint    : {db_host}:{db_port}/{db_service} "
+                f"(auto-discovered from '{db_identifier}', status: {rds_status})"
+            )
+        logs.append("=" * 76)
+
+        # 2. Download baseline SQL from S3
         s3 = boto3.client("s3", region_name=aws_region)
         baseline_obj = s3.get_object(Bucket=s3_bucket, Key=dump_key)
         baseline_sql = baseline_obj["Body"].read().decode("utf-8")
         logs.append(f"[S3] Downloaded baseline '{dump_key}' ({len(baseline_sql)} bytes).")
 
-        # 2. Connect to RDS Oracle using python-oracledb Thin Mode (no Instant Client needed)
+        # 3. Connect to RDS Oracle using python-oracledb Thin Mode (no Instant Client needed)
         dsn = f"{db_host}:{db_port}/{db_service}"
         with oracledb.connect(user=db_user, password=db_password, dsn=dsn) as conn:
             with conn.cursor() as cur:
@@ -187,6 +231,7 @@ def main() -> int:
                 logs.append("[RESULT] EXECUTION STATUS: SUCCESS (All statements committed cleanly).")
 
     except Exception as exc:
+        logs.append("=" * 76)
         logs.append(f"[RESULT] EXECUTION STATUS: FAILED -> {exc}")
         append_report(args.report, logs)
         return 1

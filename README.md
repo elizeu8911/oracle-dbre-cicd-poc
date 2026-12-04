@@ -1,6 +1,6 @@
 # Oracle DBRE CI/CD Guardrails & Ephemeral Schema Testing POC
 
-An interview-ready **Database Reliability Engineering (DBRE)** Proof of Concept built on **GitHub Actions**, **Terraform**, **AWS S3**, and **Amazon RDS for Oracle (SE2 License Included)**.
+**Database Reliability Engineering (DBRE)** Proof of Concept built on **GitHub Actions**, **Terraform**, **AWS S3**, and **Amazon RDS for Oracle (SE2 License Included)**.
 
 Every Pull Request from a ticket branch (`RITM*` / `CHG*`) automatically runs two gates before a DBA or peer merges database changes:
 1. **Static SQL Standards & DBRE Risk Guardrails (`scripts/validate_sql.py`)**: Enforces naming conventions (`<= 30` chars, column domain suffixes), safe online DDL (`NOT NULL` with `DEFAULT`, `NOVALIDATE` constraint checks), and blocks destructive DDL/unbounded DML.
@@ -16,7 +16,7 @@ Every Pull Request from a ticket branch (`RITM*` / `CHG*`) automatically runs tw
 
 1. **Developer Workflow (`GitHub Codespaces`)**: The engineer creates a ticket branch (`RITM00001`), commits Oracle DDL/DML changes under `sql/migrations/`, and opens a Pull Request. (Prior to live testing/demos, `terraform apply` provisions the ephemeral AWS VPC, Security Group, S3 bucket, and RDS for Oracle SE2 instance.)
 2. **Step 1 — Static Standards & Risk Gate (`validate_sql.py`)**: GitHub Actions checks out the PR diff and inspects every SQL statement against naming rules (`STD-01..05`) and operational risk checks (`RISK-01..03`).
-3. **Step 2 — Baseline Hydration from Amazon S3 (`run_oracle_test.py`)**: Once static checks pass, the runner pulls `baseline_dump.sql` from `s3://cicd-poc-elizeu` via `boto3`.
+3. **Step 2 — Baseline Hydration from Amazon S3 (`run_oracle_test.py`)**: Once static checks pass, the runner pulls `baseline_data.sql` from `s3://cicd-poc-elizeu` via `boto3`.
 4. **Step 2 (cont.) — Isolated Schema Execution on RDS Oracle**: Using `python-oracledb` in pure-Python Thin Mode over TCP `1521`, the runner drops/recreates an isolated uppercase schema (`RITM00001`), sets `CURRENT_SCHEMA = RITM00001`, applies the S3 baseline, and executes the PR migration scripts.
 5. **Step 3 — Audit Artifact & Notification (`send_report.py`)**: Execution telemetry is appended to `test_lint_report.txt`, uploaded as a GitHub Actions build artifact alongside the SQL scripts, and optionally emailed via SMTP.
 
@@ -45,7 +45,7 @@ Every Pull Request from a ticket branch (`RITM*` / `CHG*`) automatically runs tw
 │   ├── run_oracle_test.py                  # python-oracledb (thin mode) S3 baseline + migration runner
 │   └── send_report.py                      # Optional SMTP email notifier with attachments
 ├── sql/
-│   ├── baseline/baseline_dump.sql          # Baseline schema uploaded to S3
+│   ├── baseline/baseline_data.sql          # Baseline schema uploaded to S3
 │   └── migrations/RITM00001_sample_change.sql
 ├── terraform/                              # Ephemeral VPC, S3, and Single-AZ RDS Oracle SE2
 │   ├── providers.tf
@@ -82,11 +82,20 @@ Every Pull Request from a ticket branch (`RITM*` / `CHG*`) automatically runs tw
 
 ## End-to-End Setup & Cost-Minimal Demo Workflow
 
-### 1. Launch GitHub Codespaces & Configure AWS Credentials
-Open this repository in **GitHub Codespaces** (Terraform, Python 3.12, and AWS CLI work out of the box). Configure an IAM user/role in AWS Account `656118373769` with permissions for VPC, RDS, and S3:
+### 1. Launch GitHub Codespaces, Verify CLI Tools & Configure AWS Credentials
+Open this repository in **GitHub Codespaces**. First, verify that both **AWS CLI** and **Terraform** are installed and available in your container environment:
+
+```bash
+aws --version
+terraform --version
+```
+*(If either command returns `command not found`, see the [PROBLEMS](#problems--troubleshooting) section below for one-step installation instructions.)*
+
+Next, configure an IAM user/role in AWS Account `656118373769` with permissions for VPC, RDS, and S3 (or inject `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` via GitHub Codespaces Secrets):
 
 ```bash
 aws configure
+aws sts get-caller-identity
 ```
 
 ### 2. Provision Ephemeral AWS Infrastructure (Before Demo / Testing)
@@ -94,9 +103,6 @@ aws configure
 
 ```bash
 cd terraform
-cp terraform.tfvars.example terraform.tfvars
-# Edit terraform.tfvars to set a strong db_password
-
 terraform init
 terraform apply -auto-approve
 ```
@@ -109,23 +115,24 @@ cd ..
 aws s3 cp sql/baseline/baseline_data.sql s3://cicd-poc-elizeu/baseline_data.sql
 ```
 
-### 4. Configure GitHub Actions Secrets
-In your GitHub repository, navigate to **Settings -> Secrets and variables -> Actions** and add:
+### 4. Configure GitHub Actions Secrets & Variables
+In your GitHub repository, navigate to **Settings -> Secrets and variables -> Actions** and configure:
 
-| Secret Name | Value / Source |
-| :--- | :--- |
-| `AWS_ACCESS_KEY_ID` | IAM Access Key with `s3:GetObject` on `cicd-poc-elizeu` |
-| `AWS_SECRET_ACCESS_KEY` | IAM Secret Key |
-| `AWS_REGION` | `us-east-1` (or your deployed region) |
-| `S3_BUCKET_NAME` | `cicd-poc-elizeu` |
-| `DUMP_FILE_NAME` | `baseline_data.sql` |
-| `DB_HOST` | `terraform output -raw rds_address` |
-| `DB_PORT` | `1521` |
-| `DB_SERVICE_NAME` | `ORCL` |
-| `DB_USER` | `dbadmin` |
-| `DB_PASSWORD` | Password set in `terraform.tfvars` |
-| `NOTIFY_EMAIL` | `elizeu_sferreira@hotmail.com` *(optional)* |
-| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASSWORD` | Optional SMTP credentials for email delivery |
+| Name | Tab (`Secrets` vs `Variables`) | Value / Source |
+| :--- | :--- | :--- |
+| `AWS_ACCESS_KEY_ID` | **Secrets** | IAM Access Key with `s3:GetObject` on `cicd-poc-elizeu` |
+| `AWS_SECRET_ACCESS_KEY` | **Secrets** | IAM Secret Key |
+| `DB_PASSWORD` | **Secrets** | Password set in `terraform.tfvars` |
+| `SMTP_PASSWORD` | **Secrets** | 16-char Google App Password or AWS SES SMTP password *(optional)* |
+| `AWS_REGION` | **Variables** | `us-east-1` (or your deployed region) |
+| `S3_BUCKET_NAME` | **Variables** | `cicd-poc-elizeu` |
+| `DUMP_FILE_NAME` | **Variables** | `baseline_data.sql` |
+| `DB_HOST` | **Variables** *(or Secrets)* | `terraform output -raw rds_address` |
+| `DB_PORT` | **Variables** | `1521` |
+| `DB_SERVICE_NAME` | **Variables** | `ORCL` |
+| `DB_USER` | **Variables** | `dbadmin` |
+| `NOTIFY_EMAIL` | **Variables** | `dba-email@example.com` *(optional)* |
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` | **Variables** | Optional SMTP host (`smtp.gmail.com`), port (`587`), and sender user |
 
 ### 5. Trigger a Ticket Pull Request Demo
 ```bash
@@ -135,12 +142,73 @@ git add sql/migrations/RITM00001_sample_change.sql
 git commit -m "RITM00001: Add order shipment tracking table and channel column"
 git push -u origin RITM00001
 ```
-Open a Pull Request on GitHub. Watch the **DBRE Oracle CI/CD** workflow lint the SQL, hydrate `RITM00001` on RDS Oracle from S3, execute the migration, and publish `test_lint_report.txt` as a downloadable build artifact.
+Open a Pull Request on GitHub (or run `gh pr create --base main --head RITM00001 --fill`). Watch the **DBRE Oracle CI/CD** workflow lint the SQL, hydrate `RITM00001` on RDS Oracle from S3, execute the migration, and publish `test_lint_report.txt` as a downloadable build artifact.
 
-### 6. Tear Down Infrastructure Immediately After Demo
+### 6. Tear Down Infrastructure & Clean Up Ticket Branches After Demo
+Switch back to `main`, delete both the remote and local ticket branches so future demos start fresh, and destroy the ephemeral AWS infrastructure:
+
 ```bash
+# Switch to main and clean up remote + local ticket branches
+git checkout main
+git push -d origin RITM00001
+git branch -D RITM00001
+
+# Tear down ephemeral AWS resources (RDS, VPC, S3)
 cd terraform
-terraform destroy -auto-approve
+terraform destroy
+```
+*(Note: Use `git branch -d RITM00001` if the PR was merged into `main`, or `git branch -D RITM00001` if closing/discarding an unmerged demo branch.)*
+
+---
+
+## PROBLEMS & Troubleshooting
+
+Below are common environment issues encountered when setting up a fresh GitHub Codespaces container and how to resolve them:
+
+### 1. Git Commit GPG Signing Error (`403 | Author is invalid`)
+**Error:**
+```text
+error: gpg failed to sign the data:
+[GNUPG:] BEGIN_SIGNING
+2026/12/04 11:43:47 error signing commit: error signing commit: error making request: 403 | Author is invalid, error making request: 403 | Author is invalid
+```
+**Solution:**
+Disable automatic GPG commit signing in the local repository and align your Git author identity:
+```bash
+git config commit.gpgsign false
+git config user.name "Elizeu Ferreira"
+git config user.email "elizeu8911@gmail.com"
+OR 
+git config commit.gpgsign false (to disable gpg sign)
+```
+
+### 2. AWS CLI Not Installed in GitHub Codespaces (`aws --version`)
+**Symptom:** Running `aws --version` returns `aws: command not found`.
+
+**Solution (Install AWS CLI v2):**
+```bash
+curl -fsSL https://awscli.amazonaws.com/v2/install.sh | bash
+```
+*(Alternatively, using the official zip installer on Linux x86_64 if the install script requires `sudo`):*
+```bash
+curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "/tmp/awscliv2.zip"
+unzip -q /tmp/awscliv2.zip -d /tmp
+sudo /tmp/aws/install
+rm -rf /tmp/aws /tmp/awscliv2.zip
+```
+
+### 3. Terraform Not Installed in GitHub Codespaces (`terraform --version`)
+**Symptom:** Running `terraform --version` returns `terraform: command not found`.
+
+**Solution (Install HashiCorp Terraform via APT):**
+```bash
+sudo apt-get update && sudo apt-get install -y gnupg software-properties-common wget
+wget -O- https://apt.releases.hashicorp.com/gpg | \
+  gpg --dearmor | \
+  sudo tee /usr/share/keyrings/hashicorp-archive-keyring.gpg > /dev/null
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] https://apt.releases.hashicorp.com $(lsb_release -cs) main" | \
+  sudo tee /etc/apt/sources.list.d/hashicorp.list
+sudo apt-get update && sudo apt-get install -y terraform
 ```
 
 ---
@@ -162,4 +230,5 @@ During an architectural discussion, each component of this lightweight POC maps 
 | **Database Platform & Isolation** | Single-AZ **Amazon RDS for Oracle SE2** creating ephemeral `<TICKET_ID>` schemas (`RITM00001`). | **Oracle Database@AWS (Exadata Infrastructure)** using **Multitenant CDB/PDB** thin clones (instant copy-on-write snapshot PDBs per CI pipeline/ticket) with Data Guard & GoldenGate. |
 | **Schema Migration Engine** | Custom Python runner (`run_oracle_test.py`) executing ordered SQL scripts. | **Liquibase** or **Flyway** tracking cryptographic checksums (`DATABASECHANGELOG`), rollback scripts, Edition-Based Redefinition (EBR), and `DBMS_REDEFINITION` for zero-downtime DDL. |
 | **SQL Quality & Automated Testing** | Python regex/AST static checks (`validate_sql.py`) enforcing `STD-01..05` and `RISK-01..03`. | Static analysis combined with **utPLSQL** unit testing for PL/SQL packages, SQL Plan Management (SPM) regression checks, and automated `EXPLAIN PLAN` cost gates. |
-| **Network Security** | Publicly accessible ephemeral
+| **Network Security** | Publicly accessible ephemeral RDS endpoint (`1521`) for GitHub-hosted runners. | Private subnets only; **Self-Hosted Ephemeral GitHub Runners** on AWS EKS/ECS reaching Exadata Client Subnets over AWS Transit Gateway / VPC Lattice with TLS (`TCPS:2484`) and AWS Secrets Manager rotation. |
+| **Observability & Post-Deploy SRE** | Pipeline log telemetry + `test_lint_report.txt` artifact & SMTP notifications. | **Oracle Enterprise Manager (OEM) 13c** (ASH/AWR, blocking session alerts, SQL performance analyzer) correlated with **Dash0** (OpenTelemetry traces, deployment markers, SLO burn-rate alerts). |
