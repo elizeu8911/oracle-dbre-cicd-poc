@@ -20,6 +20,12 @@ import boto3
 import oracledb
 
 
+def get_env_default(name: str, default: str) -> str:
+    """Return stripped env var value, falling back to default if unset OR empty string."""
+    val = os.environ.get(name, "").strip()
+    return val if val else default
+
+
 def derive_schema_name(branch_name: str) -> str:
     """Sanitize branch name (e.g., feature/RITM00001-add-col -> RITM00001) to <=30 char Oracle user."""
     base = branch_name.split("/")[-1]
@@ -101,15 +107,43 @@ def main() -> int:
     parser.add_argument("--keep-schema", action="store_true", help="Retain ticket schema after run for live inspection")
     args = parser.parse_args()
 
-    s3_bucket = os.environ["S3_BUCKET_NAME"]
-    dump_key = os.environ["DUMP_FILE_NAME"]
-    aws_region = os.environ.get("AWS_REGION", "us-east-1")
+    # Read optional/defaultable settings safely (handles empty "" passed by unset GitHub Secrets)
+    aws_region = get_env_default("AWS_REGION", "us-east-1")
+    s3_bucket = get_env_default("S3_BUCKET_NAME", "nc-poc-elizeu")
+    dump_key = get_env_default("DUMP_FILE_NAME", "baseline_dump.sql")
+    db_service = get_env_default("DB_SERVICE_NAME", "ORCL")
 
-    db_host = os.environ["DB_HOST"]
-    db_port = int(os.environ.get("DB_PORT", "1521"))
-    db_service = os.environ["DB_SERVICE_NAME"]
-    db_user = os.environ["DB_USER"]
-    db_password = os.environ["DB_PASSWORD"]
+    raw_port = get_env_default("DB_PORT", "1521")
+    try:
+        db_port = int(raw_port)
+    except ValueError:
+        append_report(
+            args.report,
+            [f"[CONFIG ERROR] Invalid DB_PORT value '{raw_port}'. Expected integer (e.g., 1521)."],
+        )
+        return 1
+
+    # Validate strictly required secrets upfront with actionable diagnostics
+    required_vars = ["DB_HOST", "DB_USER", "DB_PASSWORD", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]
+    missing = [v for v in required_vars if not os.environ.get(v, "").strip()]
+    if missing:
+        append_report(
+            args.report,
+            [
+                "=" * 76,
+                "ORACLE RDS ISOLATED SCHEMA EXECUTION REPORT",
+                f"Timestamp (UTC) : {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}",
+                "=" * 76,
+                f"[CONFIG ERROR] Missing or empty GitHub Actions Secrets: {', '.join(missing)}",
+                "Verify Repository Settings -> Secrets and variables -> Actions (not Codespaces/Environment secrets).",
+            ],
+        )
+        return 1
+
+    # Strip accidental ':port' suffix if rds_endpoint was pasted into DB_HOST instead of rds_address
+    db_host = os.environ["DB_HOST"].strip().split(":")[0]
+    db_user = os.environ["DB_USER"].strip()
+    db_password = os.environ["DB_PASSWORD"].strip()
 
     schema_name = derive_schema_name(args.branch)
     logs = [
@@ -143,6 +177,11 @@ def main() -> int:
                     with open(sql_file, "r", encoding="utf-8") as f:
                         pr_sql = f.read()
                     execute_script(cur, pr_sql, f"MIGRATION:{sql_file}", logs)
+
+                if not args.keep_schema:
+                    cur.execute(f"ALTER SESSION SET CURRENT_SCHEMA = {db_user.upper()}")
+                    cur.execute(f"DROP USER {schema_name} CASCADE")
+                    logs.append(f"[CLEANUP] Dropped temporary schema '{schema_name}'.")
 
                 conn.commit()
                 logs.append("[RESULT] EXECUTION STATUS: SUCCESS (All statements committed cleanly).")
