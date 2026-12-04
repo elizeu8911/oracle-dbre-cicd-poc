@@ -1,6 +1,6 @@
 # Oracle DBRE CI/CD Guardrails & Ephemeral Schema Testing POC
 
-An interview-ready **Database Reliability Engineering (DBRE)** Proof of Concept built on **GitHub Actions**, **Terraform**, **AWS S3**, and **Amazon RDS for Oracle (SE2 License Included)**.
+**Database Reliability Engineering (DBRE)** Proof of Concept built on **GitHub Actions**, **Terraform**, **AWS S3**, and **Amazon RDS for Oracle (SE2 License Included)**.
 
 Every Pull Request from a ticket branch (`RITM*` / `CHG*`) automatically runs two gates before a DBA or peer merges database changes:
 1. **Static SQL Standards & DBRE Risk Guardrails (`scripts/validate_sql.py`)**: Enforces naming conventions (`<= 30` chars, column domain suffixes), safe online DDL (`NOT NULL` with `DEFAULT`, `NOVALIDATE` constraint checks), and blocks destructive DDL/unbounded DML.
